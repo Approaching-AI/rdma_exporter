@@ -11,13 +11,15 @@ import (
 
 func TestPortStatisticsSources(t *testing.T) {
 	var cases []struct {
-		Name, PCI  string
-		Port       int
-		PortCount  int `json:"port_count"`
-		GIDs       []string
-		Bonds      map[string]string
-		Lower      map[string][]string
-		Interfaces []struct {
+		Name, PCI   string
+		Port        int
+		PortCount   int `json:"port_count"`
+		GIDs        []string
+		Bonds       map[string]string
+		Lower       map[string][]string
+		Directories []string
+		Links       map[string]string
+		Interfaces  []struct {
 			Name, PCI string
 			DevPort   *string `json:"dev_port"`
 			PhysPort  string  `json:"phys_port"`
@@ -55,6 +57,12 @@ func TestPortStatisticsSources(t *testing.T) {
 				if err := os.Symlink(target, filepath.Join(root, path)); err != nil {
 					t.Fatal(err)
 				}
+			}
+			for _, dir := range tc.Directories {
+				mkdir(dir)
+			}
+			for path, target := range tc.Links {
+				link(path, target)
 			}
 			for i := 1; i <= tc.PortCount; i++ {
 				write("class/infiniband/mlx5_0/ports/"+strconv.Itoa(i)+"/link_layer", "Ethernet")

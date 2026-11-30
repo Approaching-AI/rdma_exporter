@@ -34,10 +34,9 @@ func resolveStatsNetDev(root, pci string, port, portCount int, logical string) (
 		if err == nil && (!pciFunctionBDFPattern.MatchString(pci) || physicalPCI == pci) {
 			return logical, nil
 		} // The GID table supplies the port association.
-		_, netErr := os.Stat(filepath.Join(root, "class/net"))
-		if os.IsNotExist(err) && os.IsNotExist(netErr) {
+		if os.IsNotExist(err) {
 			return logical, nil
-		} // Preserve partial/chroot sysfs roots.
+		} // Missing validation metadata must not invalidate an existing direct GID.
 		if !pciFunctionBDFPattern.MatchString(pci) {
 			return "", fmt.Errorf("cannot validate netdev %s", logical)
 		}

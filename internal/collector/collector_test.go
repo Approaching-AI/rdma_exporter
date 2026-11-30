@@ -3174,3 +3174,42 @@ rdma_qp_counter_mode{device="mlx5_0",mode="none",port="1"} %g
 		})
 	}
 }
+
+func TestCollector_PCIeOwnerSuccessfulFieldRemoval(t *testing.T) {
+	provider, stats := ethernetPFWithStats(map[string]uint64{"outbound_pci_stalled_wr_events": 8, "link_down_events_phy": 2})
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2"}})
+	stats.stats["eth2"] = map[string]uint64{"outbound_pci_stalled_wr_events": 8, "link_down_events_phy": 2}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	for step := 0; step < 3; step++ {
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var source string
+		for _, f := range families {
+			if f.GetName() == "rdma_pcie_outbound_stalled_seconds_total" {
+				if len(f.Metric) != 1 {
+					t.Fatal("PCIe output duplicated")
+				}
+				for _, l := range f.Metric[0].Label {
+					if l.GetName() == "netdev" {
+						source = l.GetValue()
+					}
+				}
+			}
+		}
+		want := "ens1f0np0"
+		if step > 0 {
+			want = "eth2"
+		}
+		if source != want {
+			t.Fatalf("step %d: source=%q, want %q", step, source, want)
+		}
+		if step == 0 {
+			delete(stats.stats["ens1f0np0"], "outbound_pci_stalled_wr_events")
+		} else {
+			stats.stats["ens1f0np0"]["outbound_pci_stalled_wr_events"] = 8
+		}
+	}
+}

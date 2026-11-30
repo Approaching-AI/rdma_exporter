@@ -280,10 +280,26 @@ func (c *RdmaCollector) preparePCIeOwners(ctx context.Context, devices []rdma.De
 		if _, skip := c.unsupportedNetDevs[name]; skip {
 			continue
 		}
-		stats, err := c.readNetDevStatsWithCache(ctx, name, cache)
+		_, err := c.readNetDevStatsWithCache(ctx, name, cache)
 		if err != nil {
 			continue
 		}
+	}
+	// A successful dump can confirm that a field disappeared. A read error
+	// cannot, so retain ownership on transient failures.
+	for key, owner := range c.pcieOwners {
+		if entry, ok := cache[owner]; ok && entry.err == nil {
+			if _, present := entry.stats[key.stat]; !present {
+				delete(c.pcieOwners, key)
+			}
+		}
+	}
+	for _, name := range names {
+		entry, ok := cache[name]
+		if !ok || entry.err != nil {
+			continue
+		}
+		stats := entry.stats
 		pci := sources[name].PCIAddr
 		if !isPCIFunctionBDF(pci) {
 			continue

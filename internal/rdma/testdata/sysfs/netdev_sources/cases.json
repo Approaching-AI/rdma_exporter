@@ -217,7 +217,12 @@
     "want": [
       "eth1"
     ],
-    "error": false
+    "error": false,
+    "lower": {
+      "vlan10": [
+        "eth1"
+      ]
+    }
   },
   {
     "name": "GID equivalence",
@@ -241,7 +246,12 @@
     "want": [
       "eth1"
     ],
-    "error": false
+    "error": false,
+    "lower": {
+      "vlan10": [
+        "eth1"
+      ]
+    }
   },
   {
     "name": "GID conflict",
@@ -453,7 +463,12 @@
       "eth1",
       "eth2"
     ],
-    "error": false
+    "error": false,
+    "lower": {
+      "vlan10": [
+        "bond0"
+      ]
+    }
   },
   {
     "name": "bond GID after VLAN",
@@ -487,7 +502,12 @@
       "eth1",
       "eth2"
     ],
-    "error": false
+    "error": false,
+    "lower": {
+      "vlan10": [
+        "bond0"
+      ]
+    }
   },
   {
     "name": "VLAN-only bond GID",
@@ -672,5 +692,62 @@
       "eth2"
     ],
     "error": false
+  },
+  {
+    "name": "partial net class with another interface",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1"
+    ],
+    "bonds": {},
+    "interfaces": [],
+    "want": [
+      "eth1"
+    ],
+    "error": false,
+    "directories": [
+      "class/net/lo"
+    ]
+  },
+  {
+    "name": "partial net class with dangling device link",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1"
+    ],
+    "bonds": {},
+    "interfaces": [],
+    "want": [
+      "eth1"
+    ],
+    "error": false,
+    "links": {
+      "class/net/eth1/device": "../../../bus/pci/devices/0000:01:00.0"
+    }
+  },
+  {
+    "name": "explicit direct GID PCI conflict rejected",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1"
+    ],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:02:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
   }
 ]
