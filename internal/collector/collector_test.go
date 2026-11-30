@@ -1330,7 +1330,7 @@ func TestCollector_ResolvedBondSource(t *testing.T) {
 	provider, stats := bondedEthernetWithStatsError(syscall.EOPNOTSUPP)
 	source := "eth20"
 	provider.devices[0].PCIAddr = "0000:01:00.0"
-	provider.devices[0].Ports[0].Attributes.StatsNetDev = &source
+	provider.devices[0].Ports[0].Attributes.StatsNetDevs = []rdma.NetDevSource{{Name: source, PCIAddr: "0000:01:00.0"}}
 	stats.stats[source] = map[string]uint64{"rx_prio0_pause": 0, "link_down_events_phy": 3}
 	c := New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats))
 	if err := c.ProbeNetDevStats(context.Background()); err != nil {
@@ -1397,12 +1397,15 @@ func TestCollector_PCIeDeduplicatesWithoutDroppingPhysicalCounters(t *testing.T)
 }
 
 func TestCollector_PCIeSourceDoesNotMoveOnFailure(t *testing.T) {
-	provider, stats := ethernetPFWithStats(nil)
+	provider, stats := ethernetPFWithStats(map[string]uint64{"outbound_pci_stalled_wr_events": 8})
 	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2"}})
-	stats.errs["ens1f0np0"] = errors.New("temporary failure")
 	stats.stats["eth2"] = map[string]uint64{"outbound_pci_stalled_wr_events": 8, "link_down_events_phy": 2}
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	if _, err := reg.Gather(); err != nil {
+		t.Fatal(err)
+	}
+	stats.errs["ens1f0np0"] = errors.New("temporary failure")
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -1423,8 +1426,7 @@ func TestCollector_PCIeSourceDoesNotMoveOnFailure(t *testing.T) {
 
 func TestCollector_ResolutionFailureReportedDuringScrape(t *testing.T) {
 	provider, stats := ethernetPFWithStats(nil)
-	empty := ""
-	provider.devices[0].Ports[0].Attributes.StatsNetDev = &empty
+	provider.devices[0].Ports[0].Attributes.StatsNetDevs = []rdma.NetDevSource{}
 	provider.devices[0].Ports[0].Attributes.StatsNetDevError = "ambiguous mapping"
 	logger, logs := newCaptureLogger()
 	reg := prometheus.NewRegistry()
@@ -1449,6 +1451,156 @@ func TestCollector_ResolutionFailureReportedDuringScrape(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestCollector_BondMembersAndOwner(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failFirst), func(t *testing.T) {
+			provider, stats := bondedEthernetWithStatsError(syscall.EOPNOTSUPP)
+			provider.devices[0].PCIAddr = "0000:01:00.0"
+			provider.devices[0].Ports[0].Attributes.StatsNetDevs = []rdma.NetDevSource{{Name: "eth1", PCIAddr: "0000:01:00.0"}, {Name: "eth2", PCIAddr: "0000:01:00.1"}}
+			// Both RDMA functions advertise the same logical bond. Each physical
+			// member must be attributed to its exact PCI owner, not iteration order.
+			second := provider.devices[0]
+			second.Name = "mlx5_bond_1"
+			second.PCIAddr = "0000:01:00.1"
+			provider.devices = append(provider.devices, second)
+			for _, name := range []string{"eth1", "eth2"} {
+				stats.stats[name] = map[string]uint64{"rx_prio0_pause": 0, "link_down_events_phy": 3}
+			}
+			if failFirst {
+				stats.errs["eth1"] = errors.New("temporary failure")
+			}
+			c := New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats))
+			if err := c.ProbeNetDevStats(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			reg := prometheus.NewRegistry()
+			reg.MustRegister(c)
+			families, err := reg.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, family := range families {
+				if family.GetName() == "rdma_roce_pfc_pause_frames_total" {
+					for _, m := range family.Metric {
+						labels := map[string]string{}
+						for _, l := range m.Label {
+							labels[l.GetName()] = l.GetValue()
+						}
+						want := "mlx5_bond_0"
+						if labels["netdev"] == "eth2" {
+							want = "mlx5_bond_1"
+						}
+						if labels["device"] != want {
+							t.Fatalf("wrong owner: %v", labels)
+						}
+						count++
+					}
+				}
+			}
+			want := 2
+			if failFirst {
+				want = 1
+			}
+			if count != want {
+				t.Fatalf("PFC sources=%d, want %d", count, want)
+			}
+			if stats.CallCount("bond0") != 0 || stats.CallCount("eth1") != 2 || stats.CallCount("eth2") != 2 {
+				t.Fatal("member probe/cache not reused")
+			}
+		})
+	}
+}
+
+func TestCollector_PCIeFieldAvailableOnlyOnSecondSource(t *testing.T) {
+	provider, stats := ethernetPFWithStats(map[string]uint64{"link_down_events_phy": 2})
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2"}})
+	stats.stats["eth2"] = map[string]uint64{"outbound_pci_stalled_wr_events": 8}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	for i := 0; i < 2; i++ {
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, f := range families {
+			if f.GetName() == "rdma_pcie_outbound_stalled_seconds_total" {
+				if len(f.Metric) != 1 {
+					t.Fatal("PCIe duplicate")
+				}
+				for _, l := range f.Metric[0].Label {
+					if l.GetName() == "netdev" {
+						if l.GetValue() != "eth2" {
+							t.Fatal("PCIe source moved")
+						}
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatal("supported PCIe field was dropped")
+		}
+		stats.stats["ens1f0np0"]["outbound_pci_stalled_wr_events"] = 8
+	}
+}
+
+func TestCollector_AmbiguousSourceCannotOwnPCIe(t *testing.T) {
+	provider, stats := ethernetPFWithStats(map[string]uint64{"outbound_pci_stalled_wr_events": 8})
+	pci := provider.devices[0].PCIAddr
+	provider.devices[0].Ports[0].Attributes.StatsNetDevs = []rdma.NetDevSource{{Name: "ens1f0np0", PCIAddr: pci}}
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 3, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2", StatsNetDevs: []rdma.NetDevSource{{Name: "eth2", PCIAddr: pci}}}})
+	stats.stats["eth2"] = map[string]uint64{"outbound_pci_stalled_wr_events": 8}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	if _, err := reg.Gather(); err != nil {
+		t.Fatal(err)
+	}
+	// Make the old owner ambiguous. Its existing PCIe ownership must be
+	// invalidated before the eligible eth2 source is selected.
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: provider.devices[0].Ports[0].Attributes})
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range families {
+		if f.GetName() == "rdma_pcie_outbound_stalled_seconds_total" {
+			if len(f.Metric) != 1 {
+				t.Fatal("wrong PCIe count")
+			}
+			for _, l := range f.Metric[0].Label {
+				if l.GetName() == "netdev" {
+					if l.GetValue() != "eth2" {
+						t.Fatal("ambiguous source retained ownership")
+					}
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("eligible source was suppressed")
+	}
+}
+
+func TestCollector_CanceledMemberScrape(t *testing.T) {
+	provider, stats := ethernetPFWithStats(nil)
+	c := New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.SetContext(ctx)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	if _, err := reg.Gather(); err != nil {
+		t.Fatal(err)
+	}
+	if stats.CallCount("ens1f0np0") != 0 {
+		t.Fatal("canceled scrape still read hardware")
 	}
 }
 

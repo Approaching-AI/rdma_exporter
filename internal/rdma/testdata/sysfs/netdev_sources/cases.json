@@ -1,0 +1,676 @@
+[
+  {
+    "name": "bond all functions",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "single function physical port one",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1"
+    ],
+    "error": false
+  },
+  {
+    "name": "multiport two",
+    "pci": "0000:01:00.0",
+    "port": 2,
+    "port_count": 2,
+    "gids": [],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.0",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "multiport wrong single",
+    "pci": "0000:01:00.0",
+    "port": 2,
+    "port_count": 2,
+    "gids": [
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "multiport ambiguous",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 2,
+    "gids": [
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "",
+        "phys_port": "",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.0",
+        "dev_port": "",
+        "phys_port": "",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "missing",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [],
+    "bonds": {},
+    "interfaces": [],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "physical name only",
+    "pci": "0000:01:00.0",
+    "port": 2,
+    "port_count": 2,
+    "gids": [],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": null,
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.0",
+        "dev_port": null,
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "conflicting attributes",
+    "pci": "0000:01:00.0",
+    "port": 2,
+    "port_count": 2,
+    "gids": [],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "VLAN fallback",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "vlan10"
+    ],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1"
+    ],
+    "error": false
+  },
+  {
+    "name": "GID equivalence",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "vlan10",
+      "eth1"
+    ],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1"
+    ],
+    "error": false
+  },
+  {
+    "name": "GID conflict",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 2,
+    "gids": [
+      "eth1",
+      "eth2"
+    ],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.0",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "representor",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "rep0"
+    ],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "rep0",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "pf0vf1",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "VF fallback",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [],
+    "bonds": {},
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": true
+      }
+    ],
+    "want": [],
+    "error": true
+  },
+  {
+    "name": "partial sysfs direct GID",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1"
+    ],
+    "bonds": {},
+    "interfaces": [],
+    "want": [
+      "eth1"
+    ],
+    "error": false
+  },
+  {
+    "name": "partial GID error retained",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0",
+      "badbond"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2",
+      "badbond": ""
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": true
+  },
+  {
+    "name": "member failure isolated",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 missing"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1"
+    ],
+    "error": true
+  },
+  {
+    "name": "bond member GID",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0",
+      "eth1"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "VLAN on bond GID",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0",
+      "vlan10"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "bond GID after VLAN",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "vlan10",
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "VLAN-only bond GID",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "bond0.100"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false,
+    "lower": {
+      "bond0.100": [
+        "bond0"
+      ]
+    }
+  },
+  {
+    "name": "stacked VLAN bond GID",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "outer"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false,
+    "lower": {
+      "outer": [
+        "bond0.100"
+      ],
+      "bond0.100": [
+        "bond0"
+      ]
+    }
+  },
+  {
+    "name": "cyclic VLAN rejected",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "loop"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [],
+    "error": true,
+    "lower": {
+      "loop": [
+        "loop"
+      ]
+    }
+  },
+  {
+    "name": "bond authority after member GIDs",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1",
+      "eth2",
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.1",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  },
+  {
+    "name": "same-function bond authority after member GIDs",
+    "pci": "0000:01:00.0",
+    "port": 1,
+    "port_count": 1,
+    "gids": [
+      "eth1",
+      "eth2",
+      "bond0"
+    ],
+    "bonds": {
+      "bond0": "eth1 eth2"
+    },
+    "interfaces": [
+      {
+        "name": "eth1",
+        "pci": "0000:01:00.0",
+        "dev_port": "0",
+        "phys_port": "p0",
+        "vf": false
+      },
+      {
+        "name": "eth2",
+        "pci": "0000:01:00.0",
+        "dev_port": "1",
+        "phys_port": "p1",
+        "vf": false
+      }
+    ],
+    "want": [
+      "eth1",
+      "eth2"
+    ],
+    "error": false
+  }
+]

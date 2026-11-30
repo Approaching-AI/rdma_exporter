@@ -118,6 +118,7 @@ type RdmaCollector struct {
 	collectQP               bool
 	physPortName            func(string) string
 	unsupportedNetDevs      map[string]struct{}
+	pcieOwners              map[pcieCounter]string
 
 	collectMu sync.Mutex
 	ctxValue  atomic.Pointer[context.Context]
@@ -796,6 +797,7 @@ func New(provider Provider, logger *slog.Logger, opts ...Option) *RdmaCollector 
 		portOptionalMetrics:    make(map[string]metricEntry),
 		portOptionalStatLookup: make(map[string]string),
 		unsupportedNetDevs:     make(map[string]struct{}),
+		pcieOwners:             make(map[pcieCounter]string),
 	}
 
 	for _, spec := range optionalTrafficSpecs {
@@ -923,7 +925,7 @@ func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 		return err
 	}
 
-	seen := make(map[string]struct{})
+	seen := make(map[string]bool)
 	for _, device := range devices {
 		if device.IsVF {
 			continue
@@ -933,27 +935,27 @@ func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 			if attr.StatsNetDevError != "" {
 				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", port.ID, "err", attr.StatsNetDevError)
 			}
-			attr.NetDev = statsNetDev(attr)
-			if attr.LinkLayer != "Ethernet" || attr.NetDev == "" {
+			if attr.LinkLayer != "Ethernet" {
 				continue
 			}
-			if _, dup := seen[attr.NetDev]; dup {
-				continue
-			}
-			seen[attr.NetDev] = struct{}{}
-			if _, skip := c.unsupportedNetDevs[attr.NetDev]; skip {
-				continue
-			}
-
-			_, err := c.netDevStatsProvider.Stats(ctx, attr.NetDev)
-			if err == nil {
-				continue
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if isUnsupportedEthtool(err) {
-				c.markNetDevUnsupported(device.Name, strconv.Itoa(port.ID), attr.NetDev, err)
+			for _, source := range statsNetDevs(attr, device.PCIAddr) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if seen[source.Name] {
+					continue
+				}
+				seen[source.Name] = true
+				if _, skip := c.unsupportedNetDevs[source.Name]; skip {
+					continue
+				}
+				_, err := c.netDevStatsProvider.Stats(ctx, source.Name)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if isUnsupportedEthtool(err) {
+					c.markNetDevUnsupported(device.Name, strconv.Itoa(port.ID), source.Name, err)
+				}
 			}
 		}
 	}
@@ -1084,7 +1086,10 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 	netDevStatsCache := make(map[string]netDevStatsCacheEntry)
 	netDevHWEmitted := make(map[string]struct{})
 	netdevOwners := ethernetNetDevOwners(devices)
-	pcieSources := pcieNetDevSources(devices)
+	sourceOwners := netDevPortOwners(devices)
+	if c.collectEthtool && c.netDevStatsProvider != nil {
+		c.preparePCIeOwners(ctx, devices, netDevStatsCache, sourceOwners)
+	}
 	optionalReady := false
 	if c.collectOptional && c.optionalCounterProvider != nil {
 		if err := c.optionalCounterProvider.Prepare(ctx); err != nil {
@@ -1157,7 +1162,26 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 				c.netDevHWScrapeErrors.Inc()
 				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", portID, "err", attr.StatsNetDevError)
 			}
-			c.collectNetDevMetrics(ctx, ch, device.Name, portID, attr, device.IsVF, device.HasSRIOV, device.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted, pcieSources)
+			if !device.IsVF && attr.LinkLayer == "Ethernet" {
+				for _, source := range statsNetDevs(attr, device.PCIAddr) {
+					if attr.StatsNetDevs != nil {
+						owner := sourceOwners[source.Name]
+						if owner.ambiguous {
+							if c.collectEthtool {
+								ethtoolOK = false
+								c.logger.Warn("ambiguous physical source owner", "device", device.Name, "port", portID, "netdev", source.Name)
+							}
+							continue
+						}
+						if owner.device != device.Name || owner.port != port.ID {
+							continue
+						}
+					}
+					physicalAttr := attr
+					physicalAttr.NetDev = source.Name
+					c.collectNetDevMetrics(ctx, ch, device.Name, portID, physicalAttr, device.IsVF, device.HasSRIOV, source.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted, attr.NetDev)
+				}
+			}
 
 			ch <- prometheus.MustNewConstMetric(
 				c.portInfoDesc,
@@ -1473,9 +1497,9 @@ func (c *RdmaCollector) collectNetDevMetrics(
 	netdevOwners map[string]int,
 	cache map[string]netDevStatsCacheEntry,
 	hwEmitted map[string]struct{},
-	pcieSources map[string]string,
+	logicalNetDev string,
 ) {
-	if c.netDevStatsProvider == nil || !c.collectEthtool {
+	if ctx.Err() != nil || c.netDevStatsProvider == nil || !c.collectEthtool {
 		return
 	}
 	// Ethtool collection is skipped for IB devices flagged as PCI VFs.
@@ -1486,8 +1510,6 @@ func (c *RdmaCollector) collectNetDevMetrics(
 		c.logger.Debug("skipping netdev collection for VF device", "device", deviceName, "port", portID)
 		return
 	}
-	logicalNetDev := attr.NetDev
-	attr.NetDev = statsNetDev(attr)
 	if attr.LinkLayer != "Ethernet" || attr.NetDev == "" {
 		return
 	}
@@ -1509,14 +1531,14 @@ func (c *RdmaCollector) collectNetDevMetrics(
 		return
 	}
 
-	if attr.StatsNetDev == nil {
+	if attr.StatsNetDevs == nil {
 		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
 	}
 	if _, ok := hwEmitted[attr.NetDev]; ok {
 		return
 	}
 	hwEmitted[attr.NetDev] = struct{}{}
-	if attr.StatsNetDev != nil {
+	if attr.StatsNetDevs != nil {
 		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
 	}
 	skipVPort := logicalNetDev != attr.NetDev || !isPCIFunctionBDF(pciAddr) || !hasSRIOV || netdevOwners[attr.NetDev] != 1 || isRepresentorPhysPortName(c.lookupPhysPortName(attr.NetDev))
@@ -1529,16 +1551,20 @@ func (c *RdmaCollector) collectNetDevMetrics(
 			"has_sriov", hasSRIOV,
 		)
 	}
-	// Choose PCIe ownership before I/O so a failed source cannot move the series.
-	if source := pcieSources[pciAddr]; source != "" && source != attr.NetDev {
-		filtered := make(map[string]uint64, len(stats))
-		for name, value := range stats {
-			if !isPCIeStat(name) {
-				filtered[name] = value
+	filtered := stats
+	for name := range stats {
+		if owner := c.pcieOwners[pcieCounter{pciAddr, name}]; isPCIeStat(name) && owner != "" && owner != attr.NetDev {
+			// Copy only if this source actually contains a counter owned elsewhere.
+			filtered = make(map[string]uint64, len(stats))
+			for stat, value := range stats {
+				if !isPCIeStat(stat) || c.pcieOwners[pcieCounter{pciAddr, stat}] == "" || c.pcieOwners[pcieCounter{pciAddr, stat}] == attr.NetDev {
+					filtered[stat] = value
+				}
 			}
+			break
 		}
-		stats = filtered
 	}
+	stats = filtered
 	c.emitNetDevHWMetrics(ch, deviceName, portID, attr.NetDev, stats, skipVPort)
 }
 

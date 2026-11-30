@@ -1,9 +1,11 @@
 package collector
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -202,11 +204,14 @@ func isRepresentorPhysPortName(name string) bool {
 	return rdma.IsRepresentorPhysPortName(name)
 }
 
-func statsNetDev(attr rdma.PortAttributes) string {
-	if attr.StatsNetDev != nil {
-		return *attr.StatsNetDev
+func statsNetDevs(attr rdma.PortAttributes, pci string) []rdma.NetDevSource {
+	if attr.StatsNetDevs != nil {
+		return attr.StatsNetDevs
 	}
-	return attr.NetDev
+	if attr.NetDev == "" {
+		return nil
+	}
+	return []rdma.NetDevSource{{Name: attr.NetDev, PCIAddr: pci}}
 }
 
 func (c *RdmaCollector) lookupPhysPortName(netdev string) string {
@@ -235,23 +240,94 @@ func isPCIeStat(name string) bool {
 	return pciStallPercentPattern.MatchString(name) || pciStallSecondsPattern.MatchString(name) || pciSignalPattern.MatchString(name) || name == "outbound_pci_buffer_overflow"
 }
 
-// Function identity is the only confirmed PCIe ownership scope. Do not infer
-// sharing between different functions from equal values or PCI slot numbers.
-func pcieNetDevSources(devices []rdma.Device) map[string]string {
-	sources := make(map[string]string)
+type pcieCounter struct{ pci, stat string }
+
+// Remember ownership per available field, so a missing field on one interface
+// does not hide a supported counter on another. Read failures never move it.
+func (c *RdmaCollector) preparePCIeOwners(ctx context.Context, devices []rdma.Device, cache map[string]netDevStatsCacheEntry, owners map[string]netDevPortOwner) {
+	sources := make(map[string]rdma.NetDevSource)
 	for _, device := range devices {
-		if device.IsVF || !isPCIFunctionBDF(device.PCIAddr) {
+		if device.IsVF {
 			continue
 		}
 		for _, port := range device.Ports {
-			name := statsNetDev(port.Attributes)
-			if port.Attributes.LinkLayer != "Ethernet" || name == "" {
+			if port.Attributes.LinkLayer != "Ethernet" {
 				continue
 			}
-			if current := sources[device.PCIAddr]; current == "" || name < current {
-				sources[device.PCIAddr] = name
+			for _, source := range statsNetDevs(port.Attributes, device.PCIAddr) {
+				if port.Attributes.StatsNetDevs != nil && owners[source.Name].ambiguous {
+					continue
+				}
+				sources[source.Name] = source
 			}
 		}
 	}
-	return sources
+	for key, owner := range c.pcieOwners {
+		_, unsupported := c.unsupportedNetDevs[owner]
+		if source, ok := sources[owner]; !ok || source.PCIAddr != key.pci || unsupported {
+			delete(c.pcieOwners, key)
+		}
+	}
+	names := make([]string, 0, len(sources))
+	for name := range sources {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, skip := c.unsupportedNetDevs[name]; skip {
+			continue
+		}
+		stats, err := c.readNetDevStatsWithCache(ctx, name, cache)
+		if err != nil {
+			continue
+		}
+		pci := sources[name].PCIAddr
+		if !isPCIFunctionBDF(pci) {
+			continue
+		}
+		for stat := range stats {
+			key := pcieCounter{pci, stat}
+			if isPCIeStat(stat) && c.pcieOwners[key] == "" {
+				c.pcieOwners[key] = name
+			}
+		}
+	}
+}
+
+type netDevPortOwner struct {
+	device           string
+	port             int
+	exact, ambiguous bool
+}
+
+// A member advertised by several logical ports belongs to its PCI-matched
+// RDMA port when unique; otherwise report ambiguity rather than label by order.
+func netDevPortOwners(devices []rdma.Device) map[string]netDevPortOwner {
+	owners := make(map[string]netDevPortOwner)
+	for _, device := range devices {
+		if device.IsVF {
+			continue
+		}
+		for _, port := range device.Ports {
+			if port.Attributes.LinkLayer != "Ethernet" {
+				continue
+			}
+			for _, source := range port.Attributes.StatsNetDevs {
+				candidate := netDevPortOwner{device: device.Name, port: port.ID, exact: isPCIFunctionBDF(source.PCIAddr) && source.PCIAddr == device.PCIAddr}
+				old, exists := owners[source.Name]
+				if !exists || (candidate.exact && !old.exact) {
+					owners[source.Name] = candidate
+					continue
+				}
+				if candidate.exact == old.exact && (candidate.device != old.device || candidate.port != old.port) {
+					old.ambiguous = true
+					owners[source.Name] = old
+				}
+			}
+		}
+	}
+	return owners
 }

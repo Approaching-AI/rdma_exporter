@@ -103,10 +103,16 @@ type PortAttributes struct {
 	LinkWidth string
 	LinkSpeed string
 	NetDev    string
-	// StatsNetDev is nil for providers without source resolution; an empty value
-	// means resolution failed, so the logical interface must not be scraped.
-	StatsNetDev      *string
+	// Nil preserves providers without physical source resolution. An empty slice
+	// records failed resolution; the logical interface must not be substituted.
+	StatsNetDevs     []NetDevSource
 	StatsNetDevError string
+}
+
+// NetDevSource identifies a physical statistics source and its PCI function.
+type NetDevSource struct {
+	Name    string
+	PCIAddr string
 }
 
 // SysfsProvider implements Provider backed by the node's sysfs.
@@ -343,46 +349,30 @@ func (p *SysfsProvider) readPortAttributes(root, device string, port int) (PortA
 
 	state := normalizePortState(readRaw(stateFile), portStateNames)
 	physState := normalizePortState(readRaw(physStateFile), portPhysStateNames)
-	netDev := readPortNetDev(portDir)
-	var statsNetDev *string
+	logicals := readPortNetDevs(portDir)
+	netDev := ""
+	if len(logicals) > 0 {
+		netDev = logicals[0]
+	}
+	var sources []NetDevSource
 	var statsError string
 	if read(linkLayerFile) == "Ethernet" {
 		pci, _, _, _ := p.readDevicePCIInfo(root, filepath.Join(root, classInfinibandPath, device, deviceDirName))
-		portEntries, _ := os.ReadDir(filepath.Join(root, classInfinibandPath, device, portsDirName))
-		portCount := 0
-		for _, entry := range portEntries {
+		entries, _ := os.ReadDir(filepath.Join(root, classInfinibandPath, device, portsDirName))
+		count := 0
+		for _, entry := range entries {
 			if entry.IsDir() {
 				if _, err := strconv.Atoi(entry.Name()); err == nil {
-					portCount++
+					count++
 				}
 			}
 		}
-		logicals := readPortNetDevs(portDir)
-		if len(logicals) == 0 {
-			logicals = []string{""}
+		var err error
+		sources, err = resolvePortStatsNetDevs(root, pci, port, count, logicals)
+		if err != nil {
+			statsError = err.Error()
 		}
-		resolved := ""
-		sources := make(map[string]bool)
-		for _, logical := range logicals {
-			source, err := resolveStatsNetDev(root, pci, port, portCount, logical)
-			if err != nil {
-				statsError = err.Error()
-				continue
-			}
-			sources[source] = true
-			resolved = source
-		}
-		if len(sources) == 1 {
-			statsError = ""
-		} else {
-			resolved = ""
-			if len(sources) > 1 {
-				statsError = "multiple physical statistics sources for RDMA port"
-			}
-		}
-		statsNetDev = &resolved
 	}
-
 	return PortAttributes{
 		LinkLayer:        read(linkLayerFile),
 		State:            state,
@@ -390,17 +380,9 @@ func (p *SysfsProvider) readPortAttributes(root, device string, port int) (PortA
 		LinkWidth:        read(linkWidthFile),
 		LinkSpeed:        read(rateFile),
 		NetDev:           netDev,
-		StatsNetDev:      statsNetDev,
+		StatsNetDevs:     sources,
 		StatsNetDevError: statsError,
 	}, nil
-}
-
-func readPortNetDev(portDir string) string {
-	names := readPortNetDevs(portDir)
-	if len(names) > 0 {
-		return names[0]
-	}
-	return ""
 }
 
 func readPortNetDevs(portDir string) []string {
