@@ -1326,6 +1326,132 @@ func TestCollectorIncrementsBothNetDevErrorCountersWhenBothEnabled(t *testing.T)
 	}
 }
 
+func TestCollector_ResolvedBondSource(t *testing.T) {
+	provider, stats := bondedEthernetWithStatsError(syscall.EOPNOTSUPP)
+	source := "eth20"
+	provider.devices[0].PCIAddr = "0000:01:00.0"
+	provider.devices[0].Ports[0].Attributes.StatsNetDev = &source
+	stats.stats[source] = map[string]uint64{"rx_prio0_pause": 0, "link_down_events_phy": 3}
+	c := New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats))
+	if err := c.ProbeNetDevStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.CallCount("bond0") != 0 || stats.CallCount(source) != 2 {
+		t.Fatal("probe and scrape must use physical source")
+	}
+	if got := findMetricValue(t, families, "rdma_roce_pfc_pause_frames_total"); got != 0 {
+		t.Fatalf("zero counter = %v", got)
+	}
+	for _, family := range families {
+		if family.GetName() == "rdma_roce_pfc_pause_frames_total" {
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "netdev" && label.GetValue() != source {
+						t.Fatal("wrong physical source label")
+					}
+				}
+			}
+		}
+		if family.GetName() == "rdma_port_info" {
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "netdev" && label.GetValue() != "bond0" {
+						t.Fatal("logical metadata changed")
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCollector_PCIeDeduplicatesWithoutDroppingPhysicalCounters(t *testing.T) {
+	provider, stats := ethernetPFWithStats(nil)
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2"}})
+	for _, name := range []string{"ens1f0np0", "eth2"} {
+		stats.stats[name] = map[string]uint64{"outbound_pci_stalled_wr_events": 8, "link_down_events_phy": 2}
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pciCount, phyCount := 0, 0
+	for _, family := range families {
+		if strings.Contains(family.GetName(), "stalled_seconds") {
+			pciCount += len(family.Metric)
+		}
+		if strings.Contains(family.GetName(), "link_down_events") {
+			phyCount += len(family.Metric)
+		}
+	}
+	if pciCount != 1 || phyCount != 2 {
+		t.Fatalf("PCIe=%d PHY=%d, want 1 and 2", pciCount, phyCount)
+	}
+}
+
+func TestCollector_PCIeSourceDoesNotMoveOnFailure(t *testing.T) {
+	provider, stats := ethernetPFWithStats(nil)
+	provider.devices[0].Ports = append(provider.devices[0].Ports, rdma.Port{ID: 2, Attributes: rdma.PortAttributes{LinkLayer: "Ethernet", NetDev: "eth2"}})
+	stats.errs["ens1f0np0"] = errors.New("temporary failure")
+	stats.stats["eth2"] = map[string]uint64{"outbound_pci_stalled_wr_events": 8, "link_down_events_phy": 2}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, newDiscardLogger(), WithNetDevStatsProvider(stats)))
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phyCount := 0
+	for _, f := range families {
+		if strings.Contains(f.GetName(), "stalled_seconds") && len(f.Metric) > 0 {
+			t.Fatal("PCIe identity moved after read failure")
+		}
+		if strings.Contains(f.GetName(), "link_down_events") {
+			phyCount += len(f.Metric)
+		}
+	}
+	if phyCount != 1 {
+		t.Fatal("healthy physical source was lost")
+	}
+}
+
+func TestCollector_ResolutionFailureReportedDuringScrape(t *testing.T) {
+	provider, stats := ethernetPFWithStats(nil)
+	empty := ""
+	provider.devices[0].Ports[0].Attributes.StatsNetDev = &empty
+	provider.devices[0].Ports[0].Attributes.StatsNetDevError = "ambiguous mapping"
+	logger, logs := newCaptureLogger()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(New(provider, logger, WithNetDevStatsProvider(stats)))
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "ambiguous mapping") {
+		t.Fatal("mapping failure was silent")
+	}
+	if got := findMetricValue(t, families, "rdma_netdev_scrape_errors_total"); got != 1 {
+		t.Fatalf("error count = %v", got)
+	}
+	for _, f := range families {
+		if f.GetName() == "rdma_scrape_collector_success" {
+			for _, m := range f.Metric {
+				for _, l := range m.Label {
+					if l.GetName() == "collector" && l.GetValue() == "ethtool" && m.GetGauge().GetValue() != 0 {
+						t.Fatal("failed mapping reported healthy")
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestCollector_UnsupportedNetDevLogsOnceAtProbe(t *testing.T) {
 	t.Parallel()
 

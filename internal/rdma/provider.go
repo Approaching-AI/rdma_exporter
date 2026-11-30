@@ -103,6 +103,10 @@ type PortAttributes struct {
 	LinkWidth string
 	LinkSpeed string
 	NetDev    string
+	// StatsNetDev is nil for providers without source resolution; an empty value
+	// means resolution failed, so the logical interface must not be scraped.
+	StatsNetDev      *string
+	StatsNetDevError string
 }
 
 // SysfsProvider implements Provider backed by the node's sysfs.
@@ -340,24 +344,74 @@ func (p *SysfsProvider) readPortAttributes(root, device string, port int) (PortA
 	state := normalizePortState(readRaw(stateFile), portStateNames)
 	physState := normalizePortState(readRaw(physStateFile), portPhysStateNames)
 	netDev := readPortNetDev(portDir)
+	var statsNetDev *string
+	var statsError string
+	if read(linkLayerFile) == "Ethernet" {
+		pci, _, _, _ := p.readDevicePCIInfo(root, filepath.Join(root, classInfinibandPath, device, deviceDirName))
+		portEntries, _ := os.ReadDir(filepath.Join(root, classInfinibandPath, device, portsDirName))
+		portCount := 0
+		for _, entry := range portEntries {
+			if entry.IsDir() {
+				if _, err := strconv.Atoi(entry.Name()); err == nil {
+					portCount++
+				}
+			}
+		}
+		logicals := readPortNetDevs(portDir)
+		if len(logicals) == 0 {
+			logicals = []string{""}
+		}
+		resolved := ""
+		sources := make(map[string]bool)
+		for _, logical := range logicals {
+			source, err := resolveStatsNetDev(root, pci, port, portCount, logical)
+			if err != nil {
+				statsError = err.Error()
+				continue
+			}
+			sources[source] = true
+			resolved = source
+		}
+		if len(sources) == 1 {
+			statsError = ""
+		} else {
+			resolved = ""
+			if len(sources) > 1 {
+				statsError = "multiple physical statistics sources for RDMA port"
+			}
+		}
+		statsNetDev = &resolved
+	}
 
 	return PortAttributes{
-		LinkLayer: read(linkLayerFile),
-		State:     state,
-		PhysState: physState,
-		LinkWidth: read(linkWidthFile),
-		LinkSpeed: read(rateFile),
-		NetDev:    netDev,
+		LinkLayer:        read(linkLayerFile),
+		State:            state,
+		PhysState:        physState,
+		LinkWidth:        read(linkWidthFile),
+		LinkSpeed:        read(rateFile),
+		NetDev:           netDev,
+		StatsNetDev:      statsNetDev,
+		StatsNetDevError: statsError,
 	}, nil
 }
 
 func readPortNetDev(portDir string) string {
+	names := readPortNetDevs(portDir)
+	if len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+func readPortNetDevs(portDir string) []string {
 	ndevsPath := filepath.Join(portDir, gidAttrsDirName, ndevsDirName)
 	entries, err := os.ReadDir(ndevsPath)
 	if err != nil {
-		return ""
+		return nil
 	}
 
+	var names []string
+	seen := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -367,11 +421,12 @@ func readPortNetDev(portDir string) string {
 			continue
 		}
 		value := strings.TrimSpace(string(data))
-		if value != "" {
-			return value
+		if value != "" && !seen[value] {
+			names = append(names, value)
+			seen[value] = true
 		}
 	}
-	return ""
+	return names
 }
 
 func normalizePortState(value string, names map[int]string) string {

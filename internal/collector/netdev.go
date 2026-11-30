@@ -12,18 +12,17 @@ import (
 )
 
 var (
-	netdevPrioStatPattern          = regexp.MustCompile(`^rx_prio([0-7])_(buf_discard|cong_discard|discards|marked)$`)
-	pciStallPercentPattern         = regexp.MustCompile(`^outbound_pci_stalled_(rd|wr)$`)
-	pciStallSecondsPattern         = regexp.MustCompile(`^outbound_pci_stalled_(rd|wr)_events$`)
-	pciSignalPattern               = regexp.MustCompile(`^(rx|tx)_pci_signal_integrity$`)
-	phyLanePattern                 = regexp.MustCompile(`^rx_err_lane_([0-9]+)_phy$`)
-	globalPauseFramesPattern       = regexp.MustCompile(`^(rx|tx)_global_pause$`)
-	globalPauseDurationPattern     = regexp.MustCompile(`^(rx|tx)_global_pause_duration$`)
-	globalPauseTransitionPattern   = regexp.MustCompile(`^rx_global_pause_transition$`)
-	pauseStormEventsPattern        = regexp.MustCompile(`^tx_pause_storm_(warning|error)_events$`)
-	vportRDMAPattern               = regexp.MustCompile(`^(rx|tx)_vport_rdma_(unicast|multicast)_(bytes|packets)$`)
-	pciFunctionBDFPattern          = regexp.MustCompile(`(?i)^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$`)
-	representorPhysPortNamePattern = regexp.MustCompile(`^(c[0-9]+)?pf[0-9]+(hpf|(vf|sf)[0-9]+)$`)
+	netdevPrioStatPattern        = regexp.MustCompile(`^rx_prio([0-7])_(buf_discard|cong_discard|discards|marked)$`)
+	pciStallPercentPattern       = regexp.MustCompile(`^outbound_pci_stalled_(rd|wr)$`)
+	pciStallSecondsPattern       = regexp.MustCompile(`^outbound_pci_stalled_(rd|wr)_events$`)
+	pciSignalPattern             = regexp.MustCompile(`^(rx|tx)_pci_signal_integrity$`)
+	phyLanePattern               = regexp.MustCompile(`^rx_err_lane_([0-9]+)_phy$`)
+	globalPauseFramesPattern     = regexp.MustCompile(`^(rx|tx)_global_pause$`)
+	globalPauseDurationPattern   = regexp.MustCompile(`^(rx|tx)_global_pause_duration$`)
+	globalPauseTransitionPattern = regexp.MustCompile(`^rx_global_pause_transition$`)
+	pauseStormEventsPattern      = regexp.MustCompile(`^tx_pause_storm_(warning|error)_events$`)
+	vportRDMAPattern             = regexp.MustCompile(`^(rx|tx)_vport_rdma_(unicast|multicast)_(bytes|packets)$`)
+	pciFunctionBDFPattern        = regexp.MustCompile(`(?i)^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$`)
 )
 
 func (c *RdmaCollector) emitNetDevHWMetrics(
@@ -200,7 +199,14 @@ func isPCIFunctionBDF(pciAddr string) bool {
 }
 
 func isRepresentorPhysPortName(name string) bool {
-	return representorPhysPortNamePattern.MatchString(name)
+	return rdma.IsRepresentorPhysPortName(name)
+}
+
+func statsNetDev(attr rdma.PortAttributes) string {
+	if attr.StatsNetDev != nil {
+		return *attr.StatsNetDev
+	}
+	return attr.NetDev
 }
 
 func (c *RdmaCollector) lookupPhysPortName(netdev string) string {
@@ -223,4 +229,29 @@ func readNetDevPhysPortNameFrom(root, netdev string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+func isPCIeStat(name string) bool {
+	return pciStallPercentPattern.MatchString(name) || pciStallSecondsPattern.MatchString(name) || pciSignalPattern.MatchString(name) || name == "outbound_pci_buffer_overflow"
+}
+
+// Function identity is the only confirmed PCIe ownership scope. Do not infer
+// sharing between different functions from equal values or PCI slot numbers.
+func pcieNetDevSources(devices []rdma.Device) map[string]string {
+	sources := make(map[string]string)
+	for _, device := range devices {
+		if device.IsVF || !isPCIFunctionBDF(device.PCIAddr) {
+			continue
+		}
+		for _, port := range device.Ports {
+			name := statsNetDev(port.Attributes)
+			if port.Attributes.LinkLayer != "Ethernet" || name == "" {
+				continue
+			}
+			if current := sources[device.PCIAddr]; current == "" || name < current {
+				sources[device.PCIAddr] = name
+			}
+		}
+	}
+	return sources
 }

@@ -908,8 +908,8 @@ func (c *RdmaCollector) ResetContext() {
 }
 
 // ProbeNetDevStats checks whether each Ethernet netdev supports ethtool stats.
-// Interfaces that return EOPNOTSUPP (for example Linux bonding devices such as
-// bond0 behind mlx5_bond_*) are skipped on later scrapes. Call once at process start.
+// Probe the resolved physical source, rather than caching a bond as unsupported.
+// Call once at process start.
 func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 	if c.netDevStatsProvider == nil || !c.collectEthtool {
 		return nil
@@ -930,6 +930,10 @@ func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 		}
 		for _, port := range device.Ports {
 			attr := port.Attributes
+			if attr.StatsNetDevError != "" {
+				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", port.ID, "err", attr.StatsNetDevError)
+			}
+			attr.NetDev = statsNetDev(attr)
 			if attr.LinkLayer != "Ethernet" || attr.NetDev == "" {
 				continue
 			}
@@ -1080,6 +1084,7 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 	netDevStatsCache := make(map[string]netDevStatsCacheEntry)
 	netDevHWEmitted := make(map[string]struct{})
 	netdevOwners := ethernetNetDevOwners(devices)
+	pcieSources := pcieNetDevSources(devices)
 	optionalReady := false
 	if c.collectOptional && c.optionalCounterProvider != nil {
 		if err := c.optionalCounterProvider.Prepare(ctx); err != nil {
@@ -1147,7 +1152,12 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 
 			attr := port.Attributes
-			c.collectNetDevMetrics(ctx, ch, device.Name, portID, attr, device.IsVF, device.HasSRIOV, device.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted)
+			if c.collectEthtool && !device.IsVF && attr.StatsNetDevError != "" {
+				ethtoolOK = false
+				c.netDevHWScrapeErrors.Inc()
+				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", portID, "err", attr.StatsNetDevError)
+			}
+			c.collectNetDevMetrics(ctx, ch, device.Name, portID, attr, device.IsVF, device.HasSRIOV, device.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted, pcieSources)
 
 			ch <- prometheus.MustNewConstMetric(
 				c.portInfoDesc,
@@ -1463,6 +1473,7 @@ func (c *RdmaCollector) collectNetDevMetrics(
 	netdevOwners map[string]int,
 	cache map[string]netDevStatsCacheEntry,
 	hwEmitted map[string]struct{},
+	pcieSources map[string]string,
 ) {
 	if c.netDevStatsProvider == nil || !c.collectEthtool {
 		return
@@ -1475,6 +1486,8 @@ func (c *RdmaCollector) collectNetDevMetrics(
 		c.logger.Debug("skipping netdev collection for VF device", "device", deviceName, "port", portID)
 		return
 	}
+	logicalNetDev := attr.NetDev
+	attr.NetDev = statsNetDev(attr)
 	if attr.LinkLayer != "Ethernet" || attr.NetDev == "" {
 		return
 	}
@@ -1496,12 +1509,17 @@ func (c *RdmaCollector) collectNetDevMetrics(
 		return
 	}
 
-	c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	if attr.StatsNetDev == nil {
+		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	}
 	if _, ok := hwEmitted[attr.NetDev]; ok {
 		return
 	}
 	hwEmitted[attr.NetDev] = struct{}{}
-	skipVPort := !isPCIFunctionBDF(pciAddr) || !hasSRIOV || netdevOwners[attr.NetDev] != 1 || isRepresentorPhysPortName(c.lookupPhysPortName(attr.NetDev))
+	if attr.StatsNetDev != nil {
+		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	}
+	skipVPort := logicalNetDev != attr.NetDev || !isPCIFunctionBDF(pciAddr) || !hasSRIOV || netdevOwners[attr.NetDev] != 1 || isRepresentorPhysPortName(c.lookupPhysPortName(attr.NetDev))
 	if skipVPort {
 		c.logger.Debug("omitting vport RDMA metrics",
 			"device", deviceName,
@@ -1510,6 +1528,16 @@ func (c *RdmaCollector) collectNetDevMetrics(
 			"pci_addr", pciAddr,
 			"has_sriov", hasSRIOV,
 		)
+	}
+	// Choose PCIe ownership before I/O so a failed source cannot move the series.
+	if source := pcieSources[pciAddr]; source != "" && source != attr.NetDev {
+		filtered := make(map[string]uint64, len(stats))
+		for name, value := range stats {
+			if !isPCIeStat(name) {
+				filtered[name] = value
+			}
+		}
+		stats = filtered
 	}
 	c.emitNetDevHWMetrics(ch, deviceName, portID, attr.NetDev, stats, skipVPort)
 }
