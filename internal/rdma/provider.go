@@ -103,6 +103,16 @@ type PortAttributes struct {
 	LinkWidth string
 	LinkSpeed string
 	NetDev    string
+	// Nil preserves providers without physical source resolution. An empty slice
+	// records failed resolution; the logical interface must not be substituted.
+	StatsNetDevs     []NetDevSource
+	StatsNetDevError string
+}
+
+// NetDevSource identifies a physical statistics source and its PCI function.
+type NetDevSource struct {
+	Name    string
+	PCIAddr string
 }
 
 // SysfsProvider implements Provider backed by the node's sysfs.
@@ -339,25 +349,51 @@ func (p *SysfsProvider) readPortAttributes(root, device string, port int) (PortA
 
 	state := normalizePortState(readRaw(stateFile), portStateNames)
 	physState := normalizePortState(readRaw(physStateFile), portPhysStateNames)
-	netDev := readPortNetDev(portDir)
-
+	logicals := readPortNetDevs(portDir)
+	netDev := ""
+	if len(logicals) > 0 {
+		netDev = logicals[0]
+	}
+	var sources []NetDevSource
+	var statsError string
+	if read(linkLayerFile) == "Ethernet" {
+		pci, _, _, _ := p.readDevicePCIInfo(root, filepath.Join(root, classInfinibandPath, device, deviceDirName))
+		entries, _ := os.ReadDir(filepath.Join(root, classInfinibandPath, device, portsDirName))
+		count := 0
+		for _, entry := range entries {
+			if entry.IsDir() {
+				if _, err := strconv.Atoi(entry.Name()); err == nil {
+					count++
+				}
+			}
+		}
+		var err error
+		sources, err = resolvePortStatsNetDevs(root, pci, port, count, logicals)
+		if err != nil {
+			statsError = err.Error()
+		}
+	}
 	return PortAttributes{
-		LinkLayer: read(linkLayerFile),
-		State:     state,
-		PhysState: physState,
-		LinkWidth: read(linkWidthFile),
-		LinkSpeed: read(rateFile),
-		NetDev:    netDev,
+		LinkLayer:        read(linkLayerFile),
+		State:            state,
+		PhysState:        physState,
+		LinkWidth:        read(linkWidthFile),
+		LinkSpeed:        read(rateFile),
+		NetDev:           netDev,
+		StatsNetDevs:     sources,
+		StatsNetDevError: statsError,
 	}, nil
 }
 
-func readPortNetDev(portDir string) string {
+func readPortNetDevs(portDir string) []string {
 	ndevsPath := filepath.Join(portDir, gidAttrsDirName, ndevsDirName)
 	entries, err := os.ReadDir(ndevsPath)
 	if err != nil {
-		return ""
+		return nil
 	}
 
+	var names []string
+	seen := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -367,11 +403,12 @@ func readPortNetDev(portDir string) string {
 			continue
 		}
 		value := strings.TrimSpace(string(data))
-		if value != "" {
-			return value
+		if value != "" && !seen[value] {
+			names = append(names, value)
+			seen[value] = true
 		}
 	}
-	return ""
+	return names
 }
 
 func normalizePortState(value string, names map[int]string) string {

@@ -118,6 +118,7 @@ type RdmaCollector struct {
 	collectQP               bool
 	physPortName            func(string) string
 	unsupportedNetDevs      map[string]struct{}
+	pcieOwners              map[pcieCounter]string
 
 	collectMu sync.Mutex
 	ctxValue  atomic.Pointer[context.Context]
@@ -796,6 +797,7 @@ func New(provider Provider, logger *slog.Logger, opts ...Option) *RdmaCollector 
 		portOptionalMetrics:    make(map[string]metricEntry),
 		portOptionalStatLookup: make(map[string]string),
 		unsupportedNetDevs:     make(map[string]struct{}),
+		pcieOwners:             make(map[pcieCounter]string),
 	}
 
 	for _, spec := range optionalTrafficSpecs {
@@ -908,8 +910,8 @@ func (c *RdmaCollector) ResetContext() {
 }
 
 // ProbeNetDevStats checks whether each Ethernet netdev supports ethtool stats.
-// Interfaces that return EOPNOTSUPP (for example Linux bonding devices such as
-// bond0 behind mlx5_bond_*) are skipped on later scrapes. Call once at process start.
+// Probe the resolved physical source, rather than caching a bond as unsupported.
+// Call once at process start.
 func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 	if c.netDevStatsProvider == nil || !c.collectEthtool {
 		return nil
@@ -923,33 +925,37 @@ func (c *RdmaCollector) ProbeNetDevStats(ctx context.Context) error {
 		return err
 	}
 
-	seen := make(map[string]struct{})
+	seen := make(map[string]bool)
 	for _, device := range devices {
 		if device.IsVF {
 			continue
 		}
 		for _, port := range device.Ports {
 			attr := port.Attributes
-			if attr.LinkLayer != "Ethernet" || attr.NetDev == "" {
+			if attr.StatsNetDevError != "" {
+				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", port.ID, "err", attr.StatsNetDevError)
+			}
+			if attr.LinkLayer != "Ethernet" {
 				continue
 			}
-			if _, dup := seen[attr.NetDev]; dup {
-				continue
-			}
-			seen[attr.NetDev] = struct{}{}
-			if _, skip := c.unsupportedNetDevs[attr.NetDev]; skip {
-				continue
-			}
-
-			_, err := c.netDevStatsProvider.Stats(ctx, attr.NetDev)
-			if err == nil {
-				continue
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if isUnsupportedEthtool(err) {
-				c.markNetDevUnsupported(device.Name, strconv.Itoa(port.ID), attr.NetDev, err)
+			for _, source := range statsNetDevs(attr, device.PCIAddr) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if seen[source.Name] {
+					continue
+				}
+				seen[source.Name] = true
+				if _, skip := c.unsupportedNetDevs[source.Name]; skip {
+					continue
+				}
+				_, err := c.netDevStatsProvider.Stats(ctx, source.Name)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if isUnsupportedEthtool(err) {
+					c.markNetDevUnsupported(device.Name, strconv.Itoa(port.ID), source.Name, err)
+				}
 			}
 		}
 	}
@@ -1080,6 +1086,10 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 	netDevStatsCache := make(map[string]netDevStatsCacheEntry)
 	netDevHWEmitted := make(map[string]struct{})
 	netdevOwners := ethernetNetDevOwners(devices)
+	sourceOwners := netDevPortOwners(devices)
+	if c.collectEthtool && c.netDevStatsProvider != nil {
+		c.preparePCIeOwners(ctx, devices, netDevStatsCache, sourceOwners)
+	}
 	optionalReady := false
 	if c.collectOptional && c.optionalCounterProvider != nil {
 		if err := c.optionalCounterProvider.Prepare(ctx); err != nil {
@@ -1147,7 +1157,31 @@ func (c *RdmaCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 
 			attr := port.Attributes
-			c.collectNetDevMetrics(ctx, ch, device.Name, portID, attr, device.IsVF, device.HasSRIOV, device.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted)
+			if c.collectEthtool && !device.IsVF && attr.StatsNetDevError != "" {
+				ethtoolOK = false
+				c.netDevHWScrapeErrors.Inc()
+				c.logger.Warn("cannot resolve netdev statistics source", "device", device.Name, "port", portID, "err", attr.StatsNetDevError)
+			}
+			if !device.IsVF && attr.LinkLayer == "Ethernet" {
+				for _, source := range statsNetDevs(attr, device.PCIAddr) {
+					if attr.StatsNetDevs != nil {
+						owner := sourceOwners[source.Name]
+						if owner.ambiguous {
+							if c.collectEthtool {
+								ethtoolOK = false
+								c.logger.Warn("ambiguous physical source owner", "device", device.Name, "port", portID, "netdev", source.Name)
+							}
+							continue
+						}
+						if owner.device != device.Name || owner.port != port.ID {
+							continue
+						}
+					}
+					physicalAttr := attr
+					physicalAttr.NetDev = source.Name
+					c.collectNetDevMetrics(ctx, ch, device.Name, portID, physicalAttr, device.IsVF, device.HasSRIOV, source.PCIAddr, netdevOwners, netDevStatsCache, netDevHWEmitted, attr.NetDev)
+				}
+			}
 
 			ch <- prometheus.MustNewConstMetric(
 				c.portInfoDesc,
@@ -1463,8 +1497,9 @@ func (c *RdmaCollector) collectNetDevMetrics(
 	netdevOwners map[string]int,
 	cache map[string]netDevStatsCacheEntry,
 	hwEmitted map[string]struct{},
+	logicalNetDev string,
 ) {
-	if c.netDevStatsProvider == nil || !c.collectEthtool {
+	if ctx.Err() != nil || c.netDevStatsProvider == nil || !c.collectEthtool {
 		return
 	}
 	// Ethtool collection is skipped for IB devices flagged as PCI VFs.
@@ -1496,12 +1531,17 @@ func (c *RdmaCollector) collectNetDevMetrics(
 		return
 	}
 
-	c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	if attr.StatsNetDevs == nil {
+		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	}
 	if _, ok := hwEmitted[attr.NetDev]; ok {
 		return
 	}
 	hwEmitted[attr.NetDev] = struct{}{}
-	skipVPort := !isPCIFunctionBDF(pciAddr) || !hasSRIOV || netdevOwners[attr.NetDev] != 1 || isRepresentorPhysPortName(c.lookupPhysPortName(attr.NetDev))
+	if attr.StatsNetDevs != nil {
+		c.emitRoCEPFCMetrics(ch, deviceName, portID, attr.NetDev, stats)
+	}
+	skipVPort := logicalNetDev != attr.NetDev || !isPCIFunctionBDF(pciAddr) || !hasSRIOV || netdevOwners[attr.NetDev] != 1 || isRepresentorPhysPortName(c.lookupPhysPortName(attr.NetDev))
 	if skipVPort {
 		c.logger.Debug("omitting vport RDMA metrics",
 			"device", deviceName,
@@ -1511,7 +1551,7 @@ func (c *RdmaCollector) collectNetDevMetrics(
 			"has_sriov", hasSRIOV,
 		)
 	}
-	c.emitNetDevHWMetrics(ch, deviceName, portID, attr.NetDev, stats, skipVPort)
+	c.emitNetDevHWMetrics(ch, deviceName, portID, attr.NetDev, pciAddr, stats, skipVPort)
 }
 
 func (c *RdmaCollector) emitRoCEPFCMetrics(
